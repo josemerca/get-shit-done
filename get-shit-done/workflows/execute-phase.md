@@ -759,21 +759,74 @@ increases monotonically across waves. `{status}` is `complete` (success),
 
    **If no worktrees found:** Skip silently — agents may have been spawned without worktree isolation.
 
-5.6. **Post-merge test gate (parallel mode only):**
+5.6. **Post-merge build & test gate:**
 
-   After merging all worktrees in a wave, run the project's test suite to catch
-   cross-plan integration issues that individual worktree self-checks cannot detect
-   (e.g., conflicting type definitions, removed exports, import changes).
+   After merging all worktrees in a wave (parallel mode) OR after sequential plans
+   complete in a wave (serial mode), run a build check followed by the test suite.
+   This catches:
+   - Cross-plan integration issues (parallel): conflicting types, removed exports, import drift.
+   - Compilation regressions (any mode): missing pbxproj entries, broken imports,
+     changed init signatures with stale tests — which agent self-checks miss.
 
    This addresses the Generator self-evaluation blind spot identified in Anthropic's
    harness engineering research: agents reliably report Self-Check: PASSED even when
-   merging their work creates failures.
+   merging or sequencing their work creates failures.
+
+   Both gates honor user-supplied commands via `workflow.build_command` and
+   `workflow.test_command` in `.planning/config.json`. When unset, GSD auto-detects
+   from project files (Xcode → Makefile → Justfile → language sniff).
+
+   **Step A — Build gate:**
 
    ```bash
-   # Resolve test command: project config > Makefile > language sniff
+   # Resolve build command: config > Xcode > Makefile > Justfile > language sniff
+   BUILD_CMD=$(gsd-sdk query config-get workflow.build_command --default "" 2>/dev/null || true)
+   XCODEPROJ=$(find . -maxdepth 3 -name "*.xcodeproj" -print -quit 2>/dev/null)
+   if [ -n "$XCODEPROJ" ]; then
+     SCHEME=$(xcodebuild -list -json -project "$XCODEPROJ" 2>/dev/null | node -e "try{const j=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));console.log(j.project.schemes[0]||'App')}catch(e){console.log('App')}")
+   fi
+   if [ -z "$BUILD_CMD" ]; then
+     if [ -n "$XCODEPROJ" ]; then
+       BUILD_CMD="xcodebuild build -project '$XCODEPROJ' -scheme '$SCHEME' -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/GSDMergeBuild -quiet"
+     elif [ -f "Makefile" ] && grep -q "^build:" Makefile; then
+       BUILD_CMD="make build"
+     elif { [ -f "Justfile" ] || [ -f "justfile" ]; } && grep -q "^build" Justfile justfile 2>/dev/null; then
+       BUILD_CMD="just build"
+     elif [ -f "package.json" ]; then
+       BUILD_CMD="npm run build 2>&1 || npx tsc --noEmit"
+     elif [ -f "Cargo.toml" ]; then
+       BUILD_CMD="cargo build"
+     elif [ -f "go.mod" ]; then
+       BUILD_CMD="go build ./..."
+     elif [ -f "pyproject.toml" ] || [ -f "requirements.txt" ]; then
+       CHANGED_PY=$(git diff --name-only HEAD~1 -- '*.py' 2>/dev/null | head -10)
+       [ -n "$CHANGED_PY" ] && BUILD_CMD="python -m py_compile $CHANGED_PY 2>&1 || uv run python -m py_compile $CHANGED_PY"
+     fi
+   fi
+   if [ -n "$BUILD_CMD" ]; then
+     echo "◆ Running post-wave build gate..."
+     timeout 300 bash -c "$BUILD_CMD" 2>&1 | tail -10
+     BUILD_EXIT=${PIPESTATUS[0]}
+     if [ "$BUILD_EXIT" -ne 0 ]; then
+       echo "✗ Build gate failed (exit ${BUILD_EXIT}). Fix compilation errors before proceeding."
+       WAVE_FAILURE_COUNT=$((WAVE_FAILURE_COUNT + 1))
+     else
+       echo "✓ Build gate passed"
+     fi
+   else
+     echo "⚠ No build command detected — skipping build gate"
+   fi
+   ```
+
+   **Step B — Test gate:**
+
+   ```bash
+   # Resolve test command: config > Xcode > Makefile > Justfile > language sniff
    TEST_CMD=$(gsd-sdk query config-get workflow.test_command --default "" 2>/dev/null || true)
    if [ -z "$TEST_CMD" ]; then
-     if [ -f "Makefile" ] && grep -q "^test:" Makefile; then
+     if [ -n "$XCODEPROJ" ]; then
+       TEST_CMD="xcodebuild test -project '$XCODEPROJ' -scheme '$SCHEME' -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath /tmp/GSDMergeBuild -quiet"
+     elif [ -f "Makefile" ] && grep -q "^test:" Makefile; then
        TEST_CMD="make test"
      elif [ -f "Justfile" ] || [ -f "justfile" ]; then
        TEST_CMD="just test"
